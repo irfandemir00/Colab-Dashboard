@@ -494,7 +494,7 @@ class KernelService:
             if hasattr(pooled.runtime, "_execute_streaming"):
 
                 def _silent_raw_hook(msg: dict[str, Any]) -> None:
-                    if msg.get("msg_type") == "stream":
+                    if (msg.get("header", {}).get("msg_type") or msg.get("msg_type")) == "stream":
                         content = msg.get("content", {})
                         if content.get("name") == "stdout":
                             stdout_chunks.append(str(content.get("text", "")))

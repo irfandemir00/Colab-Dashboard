@@ -53,9 +53,14 @@ impl AppState {
     /// Ensures the Python sidecar is actively streaming telemetry for the
     /// selected session at the configured polling interval.
     pub fn sync_telemetry_subscription(&mut self, cx: &mut Context<Self>) {
-        let desired = self
-            .selected_session()
-            .map(|s| (s.account_id.clone(), s.name.clone()));
+        let desired = self.selected_session().map(|s| {
+            let key = if s.status == colab_protocol::SessionRuntimeStatus::Orphaned {
+                &s.endpoint
+            } else {
+                &s.name
+            };
+            (s.account_id.clone(), key.clone())
+        });
 
         if desired == self.active_telemetry_target {
             return;
@@ -63,6 +68,8 @@ impl AppState {
 
         let previous = self.active_telemetry_target.take();
         self.active_telemetry_target = desired.clone();
+        self.telemetry_delayed = false;
+        self.telemetry_retry_ms = now_epoch_ms() + 12_000;
 
         let shared_bridge = Arc::clone(&self.bridge);
         let interval = f64::from(self.settings.telemetry_interval_secs.clamp(2, 5));
@@ -105,9 +112,14 @@ impl AppState {
         }
         self.settings.telemetry_interval_secs = clamped;
         self.persist_settings();
+        self.refresh_telemetry_stream(cx);
+        cx.notify();
+    }
+
+    fn refresh_telemetry_stream(&mut self, cx: &mut Context<Self>) {
         if let Some((acct, sess)) = self.active_telemetry_target.clone() {
             let shared_bridge = Arc::clone(&self.bridge);
-            let interval = f64::from(clamped);
+            let interval = f64::from(self.settings.telemetry_interval_secs.clamp(2, 5));
             cx.spawn(async move |_this, cx| {
                 let _ = cx
                     .background_executor()
@@ -125,7 +137,6 @@ impl AppState {
             })
             .detach();
         }
-        cx.notify();
     }
 
     /// Enables or disables global Idle Auto-Stop protection and persists it.
@@ -342,6 +353,16 @@ impl AppState {
     fn handle_sidecar_event(&mut self, event: SidecarEvent, cx: &mut Context<Self>) {
         match event {
             SidecarEvent::TelemetrySample(sample) => {
+                if self
+                    .active_telemetry_target
+                    .as_ref()
+                    .is_some_and(|(account, session)| {
+                        account == &sample.account_id && session == &sample.session
+                    })
+                {
+                    self.telemetry_delayed = false;
+                    self.telemetry_retry_ms = now_epoch_ms() + 12_000;
+                }
                 let alert = self.alerts.evaluate_telemetry(&sample);
                 self.telemetry.record(sample);
                 if let Some(ev) = alert {
@@ -408,6 +429,27 @@ impl AppState {
 
     fn tick_guards(&mut self, cx: &mut Context<Self>) {
         let now = now_epoch_ms();
+        if self
+            .banner
+            .as_ref()
+            .is_some_and(|notice| notice.expired(now))
+        {
+            self.clear_banner(cx);
+        }
+        if let Some((account, session)) = &self.active_telemetry_target
+            && now >= self.telemetry_retry_ms
+            && self
+                .telemetry
+                .history(account, session)
+                .and_then(|ring| ring.latest())
+                .is_none_or(|sample| now.saturating_sub(sample.timestamp_ms) >= 12_000)
+        {
+            self.telemetry_delayed = true;
+            self.telemetry_retry_ms = now + 15_000;
+            self.ensure_telemetry_event_pump(cx);
+            self.refresh_telemetry_stream(cx);
+            cx.notify();
+        }
         let actions = self.idle_guard.tick(now);
 
         for action in actions {
@@ -422,10 +464,7 @@ impl AppState {
                         .t("toast.autostop_warn_body")
                         .replace("{session}", &session)
                         .replace("{secs}", &remaining_secs.to_string());
-                    self.banner = Some(BannerNotice {
-                        level: NoticeLevel::Warning,
-                        message: body.clone(),
-                    });
+                    self.banner = Some(BannerNotice::new(NoticeLevel::Warning, body.clone()));
                     self.push_activity(NoticeLevel::Warning, body.clone());
                     self.notify_toast(title, body, ToastLevel::Warning);
                 }
@@ -467,10 +506,7 @@ impl AppState {
                     .replace("{pct}", &format!("{vram_pct:.0}"))
                     .replace("{used}", &format!("{:.1}", used_mb / 1024.0))
                     .replace("{total}", &format!("{:.1}", total_mb / 1024.0));
-                self.banner = Some(BannerNotice {
-                    level: NoticeLevel::Warning,
-                    message: body.clone(),
-                });
+                self.banner = Some(BannerNotice::new(NoticeLevel::Warning, body.clone()));
                 self.push_activity(NoticeLevel::Warning, body.clone());
                 self.notify_toast(title, body, ToastLevel::Warning);
             }
@@ -503,10 +539,7 @@ impl AppState {
                 let body = self
                     .t("toast.session_disconnected_body")
                     .replace("{session}", &session);
-                self.banner = Some(BannerNotice {
-                    level: NoticeLevel::Warning,
-                    message: body.clone(),
-                });
+                self.banner = Some(BannerNotice::new(NoticeLevel::Warning, body.clone()));
                 self.push_activity(NoticeLevel::Warning, body.clone());
                 self.notify_toast(title, body, ToastLevel::Error);
             }

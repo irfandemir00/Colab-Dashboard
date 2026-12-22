@@ -8,7 +8,10 @@ mod horizon;
 mod navigation;
 mod overview;
 use super::style::icon;
-use gpui::{FontWeight, StatefulInteractiveElement, prelude::FluentBuilder};
+use gpui::{
+    Animation, AnimationExt, FontWeight, StatefulInteractiveElement, ease_out_quint,
+    prelude::FluentBuilder,
+};
 use navigation::Page;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -48,6 +51,7 @@ const DOCK_LAYOUT_VERSION: usize = 4;
 /// Top-level desktop studio shell owning the reactive [`AppState`] and [`DockArea`].
 pub struct WorkspaceView {
     page: Page,
+    page_revision: usize,
     focus: gpui::FocusHandle,
     collapsed: bool,
     logo: std::sync::Arc<gpui::Image>,
@@ -167,6 +171,7 @@ impl WorkspaceView {
         focus.focus(window, cx);
         Self {
             page: Page::Home,
+            page_revision: 0,
             focus,
             collapsed: false,
             logo: std::sync::Arc::new(gpui::Image::from_bytes(
@@ -424,6 +429,11 @@ impl Render for WorkspaceView {
                             .on_click(move |_, _, cx| {
                                 state_dismiss.update(cx, |s, cx| s.clear_banner(cx));
                             }),
+                    )
+                    .with_animation(
+                        ("banner-entry", notice.created_ms as usize),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |bar, t| bar.opacity(t).relative().top(px(-6. * (1. - t))),
                     ),
             );
         }
@@ -443,6 +453,20 @@ impl Render for WorkspaceView {
             .size_full()
             .text_color(theme.foreground)
             .child(rail)
-            .child(root.child(div().flex_1().min_h(px(0.)).w_full().child(content)))
+            .child(
+                root.child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(content)
+                        .with_animation(
+                            ("page-entry", self.page_revision),
+                            Animation::new(Duration::from_millis(220))
+                                .with_easing(ease_out_quint()),
+                            |page, t| page.opacity(t).relative().top(px(10. * (1. - t))),
+                        ),
+                ),
+            )
     }
 }

@@ -8,17 +8,23 @@ from __future__ import annotations
 import base64
 import json
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from colab_cli.runtime import ColabRuntime
+from colab_cli.state import SessionState, StateStore
 
+from colab_bridge.auth_store import AuthStore
 from colab_bridge.files_service import FilesService, normalize_remote_path
 from colab_bridge.kernel_service import KernelService
 from colab_bridge.protocol import RpcErrorCode, RpcHandlerError
-from colab_bridge.vm_ops_service import VmOpsService
+from colab_bridge.ssh_proxy import proxy_command, run_proxy
+from colab_bridge.vm_ops_service import VmOpsService, _build_drive_mount_code, _extract_marked_json
 
 
 @dataclass
@@ -133,17 +139,12 @@ class _FakeContentsClient:
         raise AssertionError(f"Unexpected method {method}")
 
 
-class _FakeProfile:
-    def __init__(self, imported: bool = True) -> None:
-        self.imported_from_default_cli = imported
-
-
 class _FakeAuthStore:
     def __init__(self, imported: bool = True) -> None:
         self._imported = imported
 
-    def get_profile(self, _account_id: str) -> _FakeProfile:
-        return _FakeProfile(self._imported)
+    def get_profile(self, _account_id: str) -> dict[str, Any]:
+        return {"id": _account_id, "imported_from_default_cli": self._imported}
 
 
 class _FakeSessionService:
@@ -164,6 +165,7 @@ class _FakeRuntime(ColabRuntime):
     def _execute_streaming(
         self, code: str, output_hook: Any, timeout: float | None
     ) -> dict[str, Any]:
+        compile(code, "<vm-helper>", "exec")
         for line in self._responder(code):
             output_hook(
                 {"header": {"msg_type": "stream"}, "content": {"name": "stdout", "text": line}}
@@ -172,6 +174,46 @@ class _FakeRuntime(ColabRuntime):
 
     def stop(self, shutdown_kernel: bool = False) -> None:
         return None
+
+
+def test_markdown_editor_requests_original_bytes() -> None:
+    store = _FakeStateStore({"gpu-1": _FakeLocalSession(name="gpu-1")})
+    contents = _FakeContentsClient()
+    path = "content/sample_data/README.md"
+    original = "# Örnek\r\n\r\n**Markdown**\n"
+    contents.files[path] = original.encode()
+    request = Mock(wraps=contents._request)
+    contents._request = request
+    service = FilesService(
+        auth_store=_FakeAuthStore(),
+        contents_factory=lambda _: contents,
+        state_store_factory=lambda _: store,
+    )
+    args = dict(account_id="p1", session="gpu-1", remote_path="/" + path)
+    assert service.read_text(**args)["content"] == original
+    request.assert_called_once_with(
+        "GET", path, params={"content": "1", "type": "file", "format": "base64"}
+    )
+    request.return_value = {"type": "notebook", "format": "json", "content": {"nbformat": 4}}
+    with pytest.raises(RpcHandlerError, match="original source"):
+        service.read_text(**args)
+    assert contents.files[path] == original.encode()
+
+
+def test_proxy_uses_selected_account_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth = AuthStore(state_dir=tmp_path)
+    auth._save_profiles([{"id": "a"}, {"id": "b"}])
+    name = "shared & name"
+    for account in ("a", "b"):
+        state = StateStore(path=str(auth.session_store_path(account)))
+        state.add(SessionState(name=name, endpoint=account, token="secret", url="https://test"))
+    bridge = Mock(return_value=0)
+    monkeypatch.setattr("colab_cli.commands.ssh._run_proxy_bridge", bridge)
+    assert run_proxy(auth, "b", name, "interactive") == 0
+    assert bridge.call_args.args[0].endpoint == "b"
+    assert bridge.call_args.kwargs["rm"] is False
+    cmd = proxy_command("b", name, "interactive")
+    assert name not in cmd and "secret" not in cmd
 
 
 def test_files_service_list_upload_download_edit_and_guards(tmp_path: Path) -> None:
@@ -255,6 +297,42 @@ def test_files_service_list_upload_download_edit_and_guards(tmp_path: Path) -> N
     assert del_res == {"remote_path": "/content/models/weights.txt", "deleted": True}
 
 
+@pytest.mark.parametrize(
+    ("mounted", "force", "error", "expected"),
+    [
+        (True, False, None, "already_mounted"),
+        (True, True, None, "mounted"),
+        (False, False, None, "auth_required"),
+        (False, False, "OAuth required", "auth_required"),
+        (False, False, "I/O error", "failed"),
+    ],
+)
+def test_generated_drive_script(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mounted: bool,
+    force: bool,
+    error: str | None,
+    expected: str,
+) -> None:
+    target = tmp_path / "user's drive"
+    if mounted:
+        (target / "MyDrive").mkdir(parents=True)
+    mount = Mock(side_effect=RuntimeError(error) if error else None)
+    fake_colab = SimpleNamespace(drive=SimpleNamespace(mount=mount))
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    exec(_build_drive_mount_code(str(target), force), {})
+    result = _extract_marked_json(capsys.readouterr().out)
+    assert result is not None
+    assert result["status"] == expected
+    assert result["mount_point"] == str(target)
+    if mounted and not force:
+        mount.assert_not_called()
+    else:
+        mount.assert_called_once_with(str(target), force_remount=force)
+
+
 def test_shell_reports_kernel_reply_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed kernel reply without stream output must not look like exit code zero."""
     runtime = _FakeRuntime(lambda _: [])
@@ -326,7 +404,7 @@ def test_vm_ops_packages_drive_shell_and_ssh(
         return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
 
     vm_ops = VmOpsService(
-        auth_store=_FakeAuthStore(imported=True),
+        auth_store=_FakeAuthStore(imported=False),
         session_service=_FakeSessionService(),
         kernel_service=kernel_svc,
         event_emitter=events.append,
@@ -376,3 +454,4 @@ def test_vm_ops_packages_drive_shell_and_ssh(
     assert info_after["can_launch_pty"] is True
     assert info_after["program"] == "/usr/bin/ssh"
     assert "root@colab-runtime" in info_after["args"]
+    assert "ProxyCommand=" + proxy_command("p1", "gpu-1", "interactive") in info_after["args"]

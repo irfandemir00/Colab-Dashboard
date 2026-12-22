@@ -121,7 +121,7 @@ impl WorkspaceView {
             .items_stretch()
             .gap(px(if compact { 10. } else { 18. }))
             .flex_shrink_0();
-        for (glyph, key, value, color, panel) in [
+        for (index, (glyph, key, value, color, panel)) in [
             (
                 "users",
                 "desk.connected",
@@ -143,7 +143,10 @@ impl WorkspaceView {
                 theme.primary,
                 TELEMETRY_PANEL_NAME,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             stats = stats.child(
                 surface(cx)
                     .flex_1()
@@ -190,6 +193,12 @@ impl WorkspaceView {
                                         .child("CCU"),
                                 )
                             }),
+                    )
+                    .with_animation(
+                        ("summary-card", index),
+                        Animation::new(Duration::from_millis(260 + index as u64 * 45))
+                            .with_easing(ease_out_quint()),
+                        |card, t| card.opacity(t).relative().top(px(12. * (1. - t))),
                     ),
             );
         }

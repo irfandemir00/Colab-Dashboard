@@ -133,25 +133,25 @@ def _build_drive_mount_code(mount_point: str, force_remount: bool) -> str:
         f"_mp = _json.loads({mp_json!r})\n"
         f"_force = {force_flag}\n"
         "if not _force and _os.path.isdir(_os.path.join(_mp, 'MyDrive')):\n"
-        f"    print('{_JSON_RESULT_MARKER}' + _json.dumps({{'status': 'already_mounted', "
-        "'mount_point': _mp, 'message': f'Google Drive is already mounted at {_mp}'}}))\n"
+        "    _st = 'already_mounted'\n"
+        "    _msg = f'Google Drive is already mounted at {_mp}'\n"
         "else:\n"
         "    try:\n"
         "        from google.colab import drive as _drive\n"
         "        _drive.mount(_mp, force_remount=_force)\n"
         "        if _os.path.isdir(_os.path.join(_mp, 'MyDrive')):\n"
-        f"            print('{_JSON_RESULT_MARKER}' + _json.dumps({{'status': 'mounted', "
-        "'mount_point': _mp, 'message': f'Google Drive mounted at {_mp}'}}))\n"
+        "            _st = 'mounted'\n"
+        "            _msg = f'Google Drive mounted at {_mp}'\n"
         "        else:\n"
-        f"            print('{_JSON_RESULT_MARKER}' + _json.dumps({{'status': 'auth_required', "
-        "'mount_point': _mp, 'message': 'Drive authorization required in Colab Web UI.'}}))\n"
+        "            _st = 'auth_required'\n"
+        "            _msg = 'Drive authorization required in Colab Web UI.'\n"
         "    except Exception as _exc:\n"
         "        _msg = str(_exc)\n"
         "        _needs_auth = any(k in _msg.lower() for k in "
         "('auth', 'credential', 'browser', 'frontend', 'oauth', 'timeout', 'not supported'))\n"
         "        _st = 'auth_required' if _needs_auth else 'failed'\n"
-        f"        print('{_JSON_RESULT_MARKER}' + _json.dumps({{'status': _st, "
-        "'mount_point': _mp, 'message': _msg}}))\n"
+        "_result = {'status': _st, 'mount_point': _mp, 'message': _msg}\n"
+        f"print('{_JSON_RESULT_MARKER}' + _json.dumps(_result))\n"
     )
 
 
@@ -363,6 +363,8 @@ class VmOpsService:
 
     def ssh_connection_info(self, *, account_id: str, session: str) -> dict[str, Any]:
         """Resolve whether local PTY SSH can be spawned for ``(account_id, session)``."""
+        from colab_bridge.ssh_proxy import proxy_command
+
         ssh_exe = shutil.which("ssh")
         ssh_available = ssh_exe is not None
         pub_key = _find_ssh_public_key(self._ssh_dir)
@@ -398,36 +400,12 @@ class VmOpsService:
             }
 
         try:
-            profile = self._auth_store.get_profile(account_id)
+            self._auth_store.get_profile(account_id)
         except Exception as exc:
             raise RpcHandlerError(RpcErrorCode.NOT_FOUND, str(exc)) from exc
 
-        if not profile.imported_from_default_cli:
-            return {
-                "ssh_available": True,
-                "has_ssh_key": True,
-                "ssh_key_path": ssh_key_path,
-                "can_launch_pty": False,
-                "program": None,
-                "args": [],
-                "fallback_reason": (
-                    "Interactive colab_cli SSH proxy requires a default-CLI imported profile. "
-                    "Using Structured Command Console fallback."
-                ),
-            }
-
         win = sys.platform == "win32"
-        py_exe = sys.executable.replace("\\", "/") if win else sys.executable
-        proxy_argv = [
-            py_exe,
-            "-m",
-            "colab_cli.cli",
-            "ssh",
-            "--proxy-mode",
-            "-s",
-            session,
-        ]
-        proxy_cmd = subprocess.list2cmdline(proxy_argv) if win else " ".join(proxy_argv)
+        proxy_cmd = proxy_command(account_id, session, "interactive")
         null_dev = "NUL" if win else "/dev/null"
         args = [
             "-o",

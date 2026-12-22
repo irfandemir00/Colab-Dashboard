@@ -193,6 +193,7 @@
   "telemetry.no_session_title": "Telemetri için aktif oturum seçilmedi",
   "telemetry.no_session_desc": "Kerneli bloklamadan canlı GPU, VRAM, sıcaklık, sistem RAM ve /content disk metriklerini izlemek için aktif bir Colab oturumu başlatın veya seçin.",
   "telemetry.waiting_sample": "Canlı donanım telemetrisi toplanıyor...",
+  "telemetry.slow_sample": "Henüz ölçüm alınamadı. SSH kullanılamıyorsa çekirdek boşa çıktığında tekrar denenecek.",
   "telemetry.interval_label": "Sıklık",
   "telemetry.source_label": "Kanal",
   "telemetry.gpu_util": "GPU Kullanımı",

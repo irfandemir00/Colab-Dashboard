@@ -345,15 +345,20 @@ class TelemetryService:
     def collect_once(self, sub: _Subscription) -> dict[str, Any] | None:
         """Collect a single telemetry sample using SSH-first with IDLE-kernel fallback."""
         now = self._clock()
-        raw_output: str | None = None
+        parsed = None
         source = "ssh"
 
         if now >= sub.ssh_cooldown_until:
-            raw_output = self._ssh_probe(sub.account_id, sub.session)
-            if raw_output is None:
+            try:
+                raw_output = self._ssh_probe(sub.account_id, sub.session)
+                if raw_output:
+                    parsed = parse_combined_probe_output(raw_output)
+            except Exception as exc:
+                logger.debug("SSH telemetry unavailable for '%s': %s", sub.session, exc)
+            if parsed is None:
                 sub.ssh_cooldown_until = now + SSH_FAILURE_COOLDOWN_SECS
 
-        if raw_output is None:
+        if parsed is None:
             source = "kernel"
             raw_output = self._kernel_service.execute_silent_if_idle(
                 sub.account_id,
@@ -362,10 +367,8 @@ class TelemetryService:
                 timeout_secs=KERNEL_PROBE_TIMEOUT_SECS,
             )
 
-        if not raw_output:
-            return None
-
-        parsed = parse_combined_probe_output(raw_output)
+            if raw_output:
+                parsed = parse_combined_probe_output(raw_output)
         if parsed is None:
             return None
 
@@ -402,31 +405,14 @@ class TelemetryService:
 
     def _default_ssh_probe(self, account_id: str, session: str) -> str | None:
         """Run a non-blocking one-shot SSH probe via OpenSSH + ``colab_cli`` proxy."""
+        from colab_bridge.ssh_proxy import proxy_command
+
         if shutil.which("ssh") is None or not _has_usable_ssh_key():
             return None
 
-        # Only default-CLI imported profiles can be proxied directly via ``colab_cli.cli``.
-        try:
-            profile = self._auth_store.get_profile(account_id)
-        except Exception:
-            return None
-        if not profile.imported_from_default_cli:
-            return None
-
+        self._auth_store.get_profile(account_id)
         win = sys.platform == "win32"
-        py_exe = sys.executable.replace("\\", "/") if win else sys.executable
-        proxy_argv = [
-            py_exe,
-            "-m",
-            "colab_cli.cli",
-            "ssh",
-            "--proxy-mode",
-            "-s",
-            session,
-            "--colab-internal-mode",
-            "cmd",
-        ]
-        proxy_cmd = subprocess.list2cmdline(proxy_argv) if win else " ".join(proxy_argv)
+        proxy_cmd = proxy_command(account_id, session, "cmd")
         null_dev = "NUL" if win else "/dev/null"
 
         ssh_cmd = [

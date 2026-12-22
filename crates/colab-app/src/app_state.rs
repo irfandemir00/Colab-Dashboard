@@ -63,10 +63,30 @@ pub struct ActivityEntry {
 /// Transient top-level feedback banner displayed inside the workspace.
 #[derive(Debug, Clone)]
 pub struct BannerNotice {
+    /// Each replacement gets its own display interval.
+    pub created_ms: u64,
     /// Visual tone (`Info`, `Success`, `Warning`, or `Error`).
     pub level: NoticeLevel,
     /// Localized or technical message shown to the user.
     pub message: String,
+}
+
+impl BannerNotice {
+    pub(crate) fn new(level: NoticeLevel, message: String) -> Self {
+        Self {
+            created_ms: telemetry::now_epoch_ms(),
+            level,
+            message,
+        }
+    }
+
+    fn expired(&self, now_ms: u64) -> bool {
+        let lifetime = match self.level {
+            NoticeLevel::Info | NoticeLevel::Success => 4_000,
+            NoticeLevel::Warning | NoticeLevel::Error => 8_000,
+        };
+        now_ms.saturating_sub(self.created_ms) >= lifetime
+    }
 }
 
 /// Reactive state entity shared across all dock panels, modals, and the command palette.
@@ -114,6 +134,8 @@ pub struct AppState {
     pub alerts: AlertEvaluator,
     /// Currently subscribed `(account_id, session_name)` telemetry stream.
     pub active_telemetry_target: Option<(String, String)>,
+    pub(crate) telemetry_delayed: bool,
+    telemetry_retry_ms: u64,
     tray: Option<TrayService>,
     telemetry_pump_started: bool,
     guard_ticker_started: bool,
@@ -157,6 +179,8 @@ impl AppState {
             idle_guard,
             alerts,
             active_telemetry_target: None,
+            telemetry_delayed: false,
+            telemetry_retry_ms: 0,
             tray: None,
             telemetry_pump_started: false,
             guard_ticker_started: false,
@@ -331,10 +355,7 @@ impl AppState {
 
     /// Shows a success banner and records the same message in the activity log.
     fn show_success_banner(&mut self, message: String) {
-        self.banner = Some(BannerNotice {
-            level: NoticeLevel::Success,
-            message: message.clone(),
-        });
+        self.banner = Some(BannerNotice::new(NoticeLevel::Success, message.clone()));
         self.push_activity(NoticeLevel::Success, message);
     }
 
@@ -367,15 +388,34 @@ impl AppState {
     }
 
     fn set_error_banner(&mut self, message: String) {
-        self.banner = Some(BannerNotice {
-            level: NoticeLevel::Error,
-            message,
-        });
+        self.banner = Some(BannerNotice::new(NoticeLevel::Error, message));
     }
 
     fn persist_settings(&self) {
         if let Err(err) = self.settings_store.save(&self.settings) {
             warn!(%err, "Failed to persist app settings");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BannerNotice, NoticeLevel};
+
+    #[test]
+    fn banner_lifetime_depends_on_severity_and_restarts_on_replacement() {
+        for (level, lifetime) in [
+            (NoticeLevel::Info, 4_000),
+            (NoticeLevel::Success, 4_000),
+            (NoticeLevel::Warning, 8_000),
+            (NoticeLevel::Error, 8_000),
+        ] {
+            let mut notice = BannerNotice::new(level, "test".to_owned());
+            let deadline = notice.created_ms + lifetime;
+            assert!(!notice.expired(deadline - 1));
+            assert!(notice.expired(deadline));
+            notice.created_ms = deadline - 1;
+            assert!(!notice.expired(deadline));
         }
     }
 }

@@ -10,6 +10,7 @@
 use colab_core::estimated_remaining_hours;
 use colab_protocol::{TelemetrySampleEvent, TelemetrySource};
 use gpui::prelude::FluentBuilder;
+use gpui::{Animation, AnimationExt, pulsating_between};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
@@ -19,6 +20,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::chart::AreaChart;
 use gpui_component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_component::{ActiveTheme, h_flex, v_flex};
+use std::time::Duration;
 
 use crate::app_state::AppState;
 use crate::app_state::telemetry::now_epoch_ms;
@@ -554,7 +556,13 @@ impl Render for TelemetryPanel {
 
         let no_session_title = app.t("telemetry.no_session_title").to_owned();
         let no_session_desc = app.t("telemetry.no_session_desc").to_owned();
-        let waiting_sample = app.t("telemetry.waiting_sample").to_owned();
+        let waiting_sample = app
+            .t(if app.telemetry_delayed {
+                "telemetry.slow_sample"
+            } else {
+                "telemetry.waiting_sample"
+            })
+            .to_owned();
         let source_label = app.t("telemetry.source_label").to_owned();
         let countdown_label = app.t("telemetry.autostop_countdown").to_owned();
         let busy_label = app.t("telemetry.autostop_busy").to_owned();
@@ -593,7 +601,10 @@ impl Render for TelemetryPanel {
 
         let remaining = app.idle_guard.remaining_secs(&sess.endpoint, now_ms);
         let effective_mins = app.idle_guard.effective_timeout_mins(&sess.endpoint);
-        let history = app.telemetry.history(&sess.account_id, &sess.name);
+        let history = app
+            .active_telemetry_target
+            .as_ref()
+            .and_then(|(account, target)| app.telemetry.history(account, target));
         let latest = history.and_then(|ring| ring.latest()).cloned();
 
         let mut points: Vec<ChartSamplePoint> = Vec::new();
@@ -699,6 +710,14 @@ impl Render for TelemetryPanel {
         root = root.child(session_header);
 
         if let Some(ref sample) = latest {
+            if app.telemetry_delayed {
+                root = root.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.warning)
+                        .child(waiting_sample),
+                );
+            }
             root = root
                 .child(self.render_sample_cards(sample, vram_threshold, cx))
                 .child(self.render_charts(points, max_mem_gb, cx));
@@ -713,6 +732,21 @@ impl Render for TelemetryPanel {
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .with_animation(
+                                "telemetry-pulse",
+                                Animation::new(Duration::from_millis(1400))
+                                    .repeat()
+                                    .with_max_fps(24.)
+                                    .with_easing(pulsating_between(0.4, 1.0)),
+                                |dot, t| dot.opacity(t),
+                            ),
+                    )
                     .child(
                         div()
                             .text_sm()

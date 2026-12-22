@@ -193,6 +193,7 @@
   "telemetry.no_session_title": "No active session selected for telemetry",
   "telemetry.no_session_desc": "Start or select an active Colab session to stream GPU, VRAM, temperature, system RAM, and /content disk metrics without blocking the kernel.",
   "telemetry.waiting_sample": "Collecting live hardware telemetry...",
+  "telemetry.slow_sample": "No readings yet. If SSH is unavailable, collection will retry when the kernel is idle.",
   "telemetry.interval_label": "Poll",
   "telemetry.source_label": "Channel",
   "telemetry.gpu_util": "GPU Utilization",

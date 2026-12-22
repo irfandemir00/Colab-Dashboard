@@ -85,10 +85,7 @@ impl NotebookState {
                 let msg = format!("Saved '{}'", path.display());
                 self.push_app_activity(NoticeLevel::Success, msg.clone(), cx);
                 self.app_state.update(cx, |s, cx| {
-                    s.banner = Some(BannerNotice {
-                        level: NoticeLevel::Success,
-                        message: msg,
-                    });
+                    s.banner = Some(BannerNotice::new(NoticeLevel::Success, msg));
                     cx.notify();
                 });
             }

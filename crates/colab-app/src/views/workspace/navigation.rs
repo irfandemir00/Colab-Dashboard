@@ -48,7 +48,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
+        if self.page != page {
+            self.page_revision = self.page_revision.wrapping_add(1);
+            self.page = page;
+        }
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -251,7 +254,12 @@ impl WorkspaceView {
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .truncate()
-                    .child(tr(name)),
+                    .child(tr(name))
+                    .with_animation(
+                        ("title-entry", self.page_revision),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |title, t| title.relative().left(px(7. * (1. - t))).opacity(t),
+                    ),
             )
             .child(div().flex_1())
             .child(

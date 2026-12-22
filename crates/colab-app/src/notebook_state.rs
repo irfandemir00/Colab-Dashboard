@@ -127,10 +127,7 @@ impl NotebookState {
 
     fn set_app_error(&self, message: String, cx: &mut Context<Self>) {
         self.app_state.update(cx, |s, cx| {
-            s.banner = Some(BannerNotice {
-                level: NoticeLevel::Error,
-                message: message.clone(),
-            });
+            s.banner = Some(BannerNotice::new(NoticeLevel::Error, message.clone()));
             s.push_activity(NoticeLevel::Error, message);
             cx.notify();
         });

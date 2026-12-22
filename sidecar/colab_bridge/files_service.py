@@ -450,7 +450,7 @@ class FilesService:
             payload = contents._request(
                 "GET",
                 _api_relative_path(canonical),
-                params={"content": "1"},
+                params={"content": "1", "type": "file", "format": "base64"},
             )
         except FileNotFoundError as exc:
             raise RpcHandlerError(RpcErrorCode.NOT_FOUND, str(exc)) from exc
@@ -466,7 +466,17 @@ class FilesService:
                 f"Cannot open directory '{canonical}' as a text file",
             )
 
-        raw_bytes = _decode_contents_bytes(payload if isinstance(payload, dict) else {})
+        # Jupytext can serve Markdown and scripts as synthetic notebooks. Never
+        # let a save replace the source file with that converted representation.
+        if not isinstance(payload, dict) or payload.get("content") is None or (
+            not canonical.lower().endswith(".ipynb")
+            and (payload.get("type") == "notebook" or payload.get("format") == "json")
+        ):
+            raise RpcHandlerError(
+                RpcErrorCode.INVALID_PARAMS,
+                f"Could not read the original source of '{canonical}' safely.",
+            )
+        raw_bytes = _decode_contents_bytes(payload)
         if len(raw_bytes) > MAX_TEXT_EDIT_BYTES:
             raise RpcHandlerError(
                 RpcErrorCode.INVALID_PARAMS,

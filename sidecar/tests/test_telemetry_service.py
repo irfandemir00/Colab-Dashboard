@@ -6,13 +6,19 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
+
+import pytest
 
 from colab_bridge.auth_store import AuthStore
 from colab_bridge.dispatcher import BridgeDispatcher
 from colab_bridge.kernel_service import KernelService
+from colab_bridge.ssh_proxy import proxy_command
 from colab_bridge.telemetry_service import (
     TelemetryService,
     _Subscription,
@@ -76,7 +82,12 @@ class _FakeRuntime:
 
     def _execute_streaming(self, _code: str, hook: Any, _timeout: Any) -> dict[str, Any]:
         self.probe_calls += 1
-        hook({"msg_type": "stream", "content": {"name": "stdout", "text": self._stdout_reply}})
+        hook(
+            {
+                "header": {"msg_type": "stream"},
+                "content": {"name": "stdout", "text": self._stdout_reply},
+            }
+        )
         return {"content": {"status": "ok", "execution_count": 1}}
 
     def stop(self, shutdown_kernel: bool = False) -> None:
@@ -158,6 +169,21 @@ def test_ssh_telemetry_continues_while_kernel_is_busy(tmp_path: Any) -> None:
         pooled.exec_lock.release()
 
 
+def test_ssh_probe_uses_dashboard_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth = AuthStore(state_dir=tmp_path)
+    auth._save_profiles([{"id": "acct-1", "imported_from_default_cli": False}])
+    service = TelemetryService(auth, KernelService(auth))
+    monkeypatch.setattr("shutil.which", lambda _: "ssh")
+    monkeypatch.setattr("colab_bridge.telemetry_service._has_usable_ssh_key", lambda: True)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=SAMPLE_PROBE_GPU))
+    monkeypatch.setattr(subprocess, "run", run)
+    sub = _Subscription(account_id="acct-1", session="train-t4", interval_secs=2.0)
+    sample = service.collect_once(sub)
+    assert sample is not None and sample["source"] == "ssh"
+    assert sample["gpu_name"] == "Tesla T4"
+    assert "ProxyCommand=" + proxy_command("acct-1", "train-t4", "cmd") in run.call_args.args[0]
+
+
 def test_fallback_skips_when_busy_and_collects_when_idle(tmp_path: Any) -> None:
     """When SSH fails, fallback must never block a busy kernel and must work when idle."""
     auth_store = AuthStore(state_dir=tmp_path)
@@ -174,7 +200,7 @@ def test_fallback_skips_when_busy_and_collects_when_idle(tmp_path: Any) -> None:
     def _failing_ssh(_aid: str, _sess: str) -> str | None:
         nonlocal ssh_attempts
         ssh_attempts += 1
-        return None
+        raise OSError("SSH unavailable")
 
     now = [100.0]
     telemetry_svc = TelemetryService(
