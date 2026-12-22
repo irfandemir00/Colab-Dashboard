@@ -10,9 +10,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 from colab_bridge.auth_store import AuthStore
 from colab_bridge.kernel_events import iopub_message_to_event, normalize_output_to_event
@@ -30,6 +32,16 @@ def _default_runtime_factory(**kwargs: Any) -> Any:
     from colab_cli.runtime import ColabRuntime
 
     return ColabRuntime(**kwargs)
+
+
+def _channel_ready(runtime: Any) -> bool:
+    """Jupyter start_channels can return after its wait times out."""
+    manager = getattr(runtime.kernel_client, "_manager", None)
+    client = getattr(manager, "client", None)
+    if client is None or not hasattr(client, "kernel_socket"):
+        return True  # Alternate runtime without a WebSocket interface.
+    sock = getattr(client.kernel_socket, "sock", None)
+    return bool(client.channels_running and sock and sock.connected)
 
 
 @dataclass
@@ -61,6 +73,9 @@ class KernelService:
         self._state_store_factory: StateStoreFactory | None = state_store_factory
         self._pool_lock = threading.Lock()
         self._pool: dict[tuple[str, str], _PooledKernel] = {}
+        self._connect_locks: WeakValueDictionary[tuple[str, str], threading.Lock] = (
+            WeakValueDictionary()
+        )
 
     def set_event_emitter(self, emitter: EventEmitter) -> None:
         """Replace the asynchronous notification emitter used for live streaming."""
@@ -104,6 +119,18 @@ class KernelService:
         store = self._state_store_for(account_id)
         local = store.get(session)
         if local is not None:
+            expiry = getattr(local, "token_expires_at", None)
+            if expiry is not None and expiry.timestamp() <= time.time() + 30:
+                client = self._auth_store.create_colab_client(account_id)
+                active = next(
+                    (a for a in client.list_assignments() if a.endpoint == local.endpoint), None
+                )
+                if active is None:
+                    raise RpcHandlerError(RpcErrorCode.NOT_FOUND, f"Session '{session}' ended.")
+                info = active.runtime_proxy_info
+                local.token, local.url = info.token, info.url
+                local.token_expires_at = info.expires_at()
+                store.add(local)
 
             def _on_kernel_started(kid: str) -> None:
                 local.kernel_id = kid
@@ -138,45 +165,59 @@ class KernelService:
         )
         return runtime, matched.endpoint
 
-    def _get_or_create_pooled(self, account_id: str, session: str) -> _PooledKernel:
-        """Return an existing pooled kernel or attach a fresh ``ColabRuntime``."""
+    def _open_channel(self, account_id: str, session: str, *, silent: bool) -> _PooledKernel:
+        # Retry only before submitting code. A lost reply does not establish
+        # whether the remote kernel already ran the cell.
+        for _ in range(1 if silent else 2):
+            runtime, endpoint = self._resolve_session_connection(account_id, session)
+            try:
+                if _channel_ready(runtime):
+                    return _PooledKernel(account_id, session, endpoint, runtime)
+            except Exception:
+                with suppress(Exception):
+                    runtime.stop(shutdown_kernel=False)
+                raise
+            with suppress(Exception):
+                runtime.stop(shutdown_kernel=False)
+        raise ConnectionError("Kernel WebSocket did not open")
+
+    def _get_or_create_pooled(
+        self, account_id: str, session: str, *, silent: bool = False
+    ) -> _PooledKernel:
+        """Serialize startup per session so probes and cells share one connection."""
         key = (account_id, session)
         with self._pool_lock:
-            existing = self._pool.get(key)
+            lock = self._connect_locks.setdefault(key, threading.Lock())
+        with lock:
+            with self._pool_lock:
+                existing = self._pool.get(key)
+                if existing is not None:
+                    if existing.exec_lock.locked() or _channel_ready(existing.runtime):
+                        return existing
+                    del self._pool[key]
             if existing is not None:
-                return existing
+                with suppress(Exception):
+                    existing.runtime.stop(shutdown_kernel=False)
 
-        self._emit_status(account_id, session, "starting")
-        runtime, endpoint = self._resolve_session_connection(account_id, session)
+            if not silent:
+                self._emit_status(account_id, session, "starting")
+            try:
+                pooled = self._open_channel(account_id, session, silent=silent)
+            except Exception as exc:
+                if not silent:
+                    self._emit_status(account_id, session, "disconnected")
+                if isinstance(exc, RpcHandlerError):
+                    raise
+                raise RpcHandlerError(
+                    RpcErrorCode.DEPENDENCY_UNAVAILABLE,
+                    f"Failed to connect to Colab kernel for '{session}': {exc}",
+                ) from exc
 
-        # Touch ``kernel_client`` eagerly so the WebSocket channel is warm before execution.
-        try:
-            _ = runtime.kernel_client
-        except Exception as exc:
-            self._emit_status(account_id, session, "disconnected")
-            raise RpcHandlerError(
-                RpcErrorCode.INTERNAL_ERROR,
-                f"Failed to connect to Colab kernel for '{session}': {exc}",
-            ) from exc
-
-        pooled = _PooledKernel(
-            account_id=account_id,
-            session=session,
-            endpoint=endpoint,
-            runtime=runtime,
-        )
-        with self._pool_lock:
-            current = self._pool.get(key)
-            if current is not None:
-                try:
-                    runtime.stop(shutdown_kernel=False)
-                except Exception:
-                    logger.debug("Duplicate runtime close ignored during race")
-                return current
-            self._pool[key] = pooled
-
-        self._emit_status(account_id, session, "idle")
-        return pooled
+            with self._pool_lock:
+                self._pool[key] = pooled
+            if not silent:
+                self._emit_status(account_id, session, "idle")
+            return pooled
 
     def attach(self, account_id: str, session: str) -> dict[str, Any]:
         """Attach to or reuse a persistent remote Jupyter kernel connection."""
@@ -187,6 +228,23 @@ class KernelService:
             "kernel_id": getattr(pooled.runtime, "kernel_id", None),
             "status": "idle",
         }
+
+    @contextmanager
+    def _execution_channel(self, account_id: str, session: str) -> Iterator[_PooledKernel]:
+        # A probe or previous cell may lose the channel while we wait for its lock.
+        for _ in range(2):
+            pooled = self._get_or_create_pooled(account_id, session)
+            with pooled.exec_lock:
+                with self._pool_lock:
+                    current = self._pool.get((account_id, session))
+                if current is pooled and _channel_ready(pooled.runtime):
+                    yield pooled
+                    return
+                self._discard(pooled, silent=True)
+        raise RpcHandlerError(
+            RpcErrorCode.DEPENDENCY_UNAVAILABLE,
+            "Kernel disconnected before submission. Run the cell again.",
+        )
 
     def execute(
         self,
@@ -199,10 +257,8 @@ class KernelService:
         timeout_secs: float | None = None,
     ) -> dict[str, Any]:
         """Execute ``code`` on the pooled kernel while streaming outputs live."""
-        pooled = self._get_or_create_pooled(account_id, session)
-        started = time.monotonic()
-
-        with pooled.exec_lock:
+        with self._execution_channel(account_id, session) as pooled:
+            started = time.monotonic()
             self._emit_status(account_id, session, "busy")
             last_error_name: str | None = None
             last_error_value: str | None = None
@@ -302,17 +358,23 @@ class KernelService:
                                     },
                                 )
             except TimeoutError as exc:
-                self._emit_status(account_id, session, "idle")
                 raise RpcHandlerError(RpcErrorCode.OPERATION_TIMEOUT, str(exc)) from exc
             except Exception as exc:
-                self.detach(account_id, session)
+                disconnected = not _channel_ready(pooled.runtime)
+                self._discard(pooled)
+                if disconnected:
+                    raise RpcHandlerError(
+                        RpcErrorCode.DEPENDENCY_UNAVAILABLE,
+                        "Kernel connection lost. The cell may have run. "
+                        "Check its effects before running it again.",
+                    ) from exc
                 raise RpcHandlerError(
                     RpcErrorCode.INTERNAL_ERROR,
                     f"Kernel execution failed: {exc}",
                 ) from exc
             finally:
                 with self._pool_lock:
-                    still_pooled = (account_id, session) in self._pool
+                    still_pooled = self._pool.get((account_id, session)) is pooled
                 if still_pooled:
                     self._emit_status(account_id, session, "idle")
 
@@ -341,13 +403,7 @@ class KernelService:
 
     def interrupt(self, account_id: str, session: str) -> dict[str, Any]:
         """Interrupt a running cell via SIGINT without stopping the remote VM."""
-        key = (account_id, session)
-        with self._pool_lock:
-            pooled = self._pool.get(key)
-
-        if pooled is None:
-            # Attempt direct interrupt via freshly resolved kernel handle.
-            pooled = self._get_or_create_pooled(account_id, session)
+        pooled = self._get_or_create_pooled(account_id, session)
 
         try:
             kc = pooled.runtime.kernel_client
@@ -368,6 +424,17 @@ class KernelService:
             "session": session,
             "interrupted": True,
         }
+
+    def _discard(self, pooled: _PooledKernel, *, silent: bool = False) -> None:
+        key = (pooled.account_id, pooled.session)
+        with self._pool_lock:
+            if self._pool.get(key) is not pooled:
+                return
+            del self._pool[key]
+        with suppress(Exception):
+            pooled.runtime.stop(shutdown_kernel=False)
+        if not silent:
+            self._emit_status(*key, "disconnected")
 
     def detach(self, account_id: str, session: str) -> dict[str, Any]:
         """Close the local WebSocket channel while leaving the remote VM running."""
@@ -407,21 +474,23 @@ class KernelService:
         cell is never delayed or blocked. Returns collected ``stdout`` text on
         success, or ``None`` when the kernel is busy or execution fails.
         """
-        key = (account_id, session)
-        with self._pool_lock:
-            pooled = self._pool.get(key)
-        if pooled is None:
-            try:
-                pooled = self._get_or_create_pooled(account_id, session)
-            except Exception as exc:
-                logger.debug("Telemetry kernel attach skipped for '%s': %s", session, exc)
-                return None
+        try:
+            pooled = self._get_or_create_pooled(account_id, session, silent=True)
+        except Exception as exc:
+            logger.debug("Telemetry kernel attach skipped for '%s': %s", session, exc)
+            return None
 
         if not pooled.exec_lock.acquire(blocking=False):
             return None
 
         stdout_chunks: list[str] = []
         try:
+            with self._pool_lock:
+                if self._pool.get((account_id, session)) is not pooled:
+                    return None
+            if not _channel_ready(pooled.runtime):
+                self._discard(pooled, silent=True)
+                return None
             if hasattr(pooled.runtime, "_execute_streaming"):
 
                 def _silent_raw_hook(msg: dict[str, Any]) -> None:
@@ -448,6 +517,8 @@ class KernelService:
                         if out.get("output_type") == "stream" and out.get("name") == "stdout":
                             stdout_chunks.append(str(out.get("text", "")))
         except Exception as exc:
+            if not _channel_ready(pooled.runtime):
+                self._discard(pooled, silent=True)
             logger.debug("Silent idle telemetry probe failed for '%s': %s", session, exc)
             return None
         finally:

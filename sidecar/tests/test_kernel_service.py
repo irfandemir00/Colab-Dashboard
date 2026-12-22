@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
 
 from colab_bridge.auth_store import AuthStore
 from colab_bridge.dispatcher import BridgeDispatcher
 from colab_bridge.kernel_service import KernelService
+from colab_bridge.protocol import RpcHandlerError
 
 
 class _FakeKernelClient:
@@ -20,6 +26,12 @@ class _FakeKernelClient:
 
     def __init__(self) -> None:
         self.interrupt_calls = 0
+        self._manager = SimpleNamespace(
+            client=SimpleNamespace(
+                channels_running=True,
+                kernel_socket=SimpleNamespace(sock=SimpleNamespace(connected=True)),
+            )
+        )
 
     def interrupt(self) -> None:
         self.interrupt_calls += 1
@@ -197,6 +209,76 @@ def test_persistent_pool_reuses_runtime_and_streams_events(tmp_path: Path) -> No
         ev["params"]["data"]["kind"] for ev in events if ev["params"]["event"] == "kernel_output"
     ]
     assert output_kinds == ["stdout", "stderr", "display_data", "execute_result", "error"]
+
+
+def _run_cell(svc: KernelService) -> dict[str, Any]:
+    return svc.execute(
+        account_id="acct-1", session="train-t4", stream_id="s", cell_id="c", code="train()"
+    )
+
+
+def test_closed_socket_replaced_before_submission(tmp_path: Path) -> None:
+    svc, _, created = _make_service(tmp_path)
+    svc.attach("acct-1", "train-t4")
+    old = created[0]
+    old.kernel_client._manager.client.kernel_socket.sock = None
+    assert _run_cell(svc)["status"] == "ok"
+    assert old.stopped and not old.shutdown_kernel_flag
+    assert old.executed_codes == []
+    assert created[1].kernel_id == old.kernel_id
+    assert created[1].executed_codes == ["train()"]
+
+
+def test_unready_startup_and_silent_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, events, created = _make_service(tmp_path)
+    factory = svc._runtime_factory
+
+    def delayed(**kwargs: Any) -> _FakeRuntime:
+        rt = factory(**kwargs)
+        rt.kernel_client._manager.client.channels_running = len(created) == 3
+        return rt
+
+    monkeypatch.setattr(svc, "_runtime_factory", delayed)
+    assert svc.execute_silent_if_idle("acct-1", "train-t4", "probe") is None
+    assert events == []
+    assert _run_cell(svc)["status"] == "ok"
+    assert [rt.executed_codes for rt in created] == [[], [], ["train()"]]
+    assert created[0].stopped and created[1].stopped
+
+
+def test_disconnect_after_send_never_replays_cell(tmp_path: Path) -> None:
+    svc, _, created = _make_service(tmp_path)
+    svc.attach("acct-1", "train-t4")
+    rt = created[0]
+
+    def drop(code: str, *_: Any) -> None:
+        rt.executed_codes.append(code)
+        rt.kernel_client._manager.client.channels_running = False
+        raise RuntimeError("Connection was lost.")
+
+    rt._execute_streaming = drop
+    with pytest.raises(RpcHandlerError, match="may have run"):
+        _run_cell(svc)
+    assert len(created) == 1 and rt.executed_codes == ["train()"]
+    assert rt.stopped and not rt.shutdown_kernel_flag
+
+
+def test_expired_proxy_token_refreshed_for_same_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, _, created = _make_service(tmp_path)
+    state = svc._state_store_for("acct-1").get("train-t4")
+    state.token_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    api = MagicMock()
+    info = MagicMock(token="fresh", url="https://updated.example")
+    info.expires_at.return_value = datetime.now(UTC) + timedelta(hours=1)
+    api.list_assignments.return_value = [
+        SimpleNamespace(endpoint=state.endpoint, runtime_proxy_info=info)
+    ]
+    monkeypatch.setattr(svc._auth_store, "create_colab_client", lambda _: api)
+    svc.attach("acct-1", "train-t4")
+    assert created[0].token == state.token == "fresh"
+    assert created[0].url == info.url
 
 
 def test_interrupt_and_detach_preserve_remote_vm(tmp_path: Path) -> None:
