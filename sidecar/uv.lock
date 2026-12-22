@@ -284,6 +284,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "google-colab-cli" },
+    { name = "requests" },
+    { name = "urllib3" },
 ]
 
 [package.dev-dependencies]
@@ -293,7 +295,11 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "google-colab-cli", specifier = ">=0.8.1" }]
+requires-dist = [
+    { name = "google-colab-cli", specifier = ">=0.8.1" },
+    { name = "requests", specifier = ">=2.32" },
+    { name = "urllib3", specifier = ">=2,<3" },
+]
 
 [package.metadata.requires-dev]
 dev = [

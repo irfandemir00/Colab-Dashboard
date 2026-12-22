@@ -204,6 +204,19 @@ class SessionService:
                 RpcErrorCode.OPERATION_TIMEOUT,
                 f"Allocation request for {acc_upper} timed out. Refresh sessions to verify.",
             ) from exc
+        except requests.exceptions.SSLError as exc:
+            raise RpcHandlerError(
+                RpcErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Could not establish a secure connection to Colab. "
+                "Check your network or proxy settings and try again.",
+                data={"kind": "tls_error", "accelerator": acc_upper},
+            ) from exc
+        except requests.exceptions.ConnectionError as exc:
+            raise RpcHandlerError(
+                RpcErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Connection to Colab failed. Refresh sessions before trying again.",
+                data={"kind": "connection_error", "accelerator": acc_upper},
+            ) from exc
         except ColabRequestError as exc:
             status = get_status_code(exc)
             if status == 400:

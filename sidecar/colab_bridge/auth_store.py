@@ -32,7 +32,8 @@ KEYRING_USERNAME = "oauth_token"
 DEFAULT_CLI_KEYRING_SERVICE = "google-colab-cli"
 DEFAULT_CLI_KEYRING_USERNAME = "oauth_token"
 DEFAULT_CLI_CONFIG_DIR = Path.home() / ".config" / "colab-cli"
-TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+OAUTH_ORIGIN = "https://oauth2.googleapis.com/"
+TOKENINFO_URL = OAUTH_ORIGIN + "tokeninfo"
 TOKENINFO_TIMEOUT_SECONDS = 8.0
 
 
@@ -79,6 +80,18 @@ def _load_oauth_client_config() -> dict[str, Any]:
         RpcErrorCode.DEPENDENCY_UNAVAILABLE,
         "OAuth client configuration not found in google-colab-cli installation",
     )
+
+
+def _refresh_credentials(creds: Any) -> None:
+    """Use the same handshake recovery for token refresh as for Colab requests."""
+    from google.auth.transport.requests import Request
+
+    from colab_bridge.transport import GoogleHTTPSAdapter
+
+    request = Request()
+    with request.session as session:
+        session.mount(OAUTH_ORIGIN, GoogleHTTPSAdapter())
+        creds.refresh(request)
 
 
 def _fetch_email_from_access_token(access_token: str | None) -> str | None:
@@ -238,6 +251,8 @@ class AuthStore:
         try:
             from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
             from google_auth_oauthlib.flow import InstalledAppFlow
+
+            from colab_bridge.transport import GoogleHTTPSAdapter
         except ImportError as exc:
             raise RpcHandlerError(
                 RpcErrorCode.DEPENDENCY_UNAVAILABLE,
@@ -246,6 +261,7 @@ class AuthStore:
 
         client_config = _load_oauth_client_config()
         flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
+        flow.oauth2session.mount(OAUTH_ORIGIN, GoogleHTTPSAdapter())
         flow.redirect_uri = REMOTE_REDIRECT_URI
         auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
 
@@ -397,7 +413,7 @@ class AuthStore:
         auth_method = profile.get("auth_method", "oauth2")
 
         try:
-            from google.auth.transport.requests import AuthorizedSession, Request
+            from google.auth.transport.requests import AuthorizedSession
             from google.oauth2.credentials import Credentials
         except ImportError as exc:
             raise RpcHandlerError(
@@ -428,7 +444,7 @@ class AuthStore:
         if not creds.valid:
             if creds.expired and creds.refresh_token:
                 try:
-                    creds.refresh(Request())
+                    _refresh_credentials(creds)
                     self._keyring.set_password(service, KEYRING_USERNAME, creds.to_json())
                 except Exception as exc:
                     label = profile.get("label", account_id)
@@ -449,6 +465,8 @@ class AuthStore:
         """Instantiate a ``colab_cli.client.Client`` bound to an isolated profile."""
         try:
             from colab_cli.client import Client, Prod
+
+            from colab_bridge.transport import GoogleHTTPSAdapter
         except ImportError as exc:
             raise RpcHandlerError(
                 RpcErrorCode.DEPENDENCY_UNAVAILABLE,
@@ -456,7 +474,9 @@ class AuthStore:
             ) from exc
 
         session = self.get_authorized_session(account_id)
-        return Client(Prod(), session)
+        env = Prod()
+        session.mount(f"{env.domain}/", GoogleHTTPSAdapter())
+        return Client(env, session)
 
     def fetch_usage(self, account_id: str | None = None) -> dict[str, Any]:
         """Fetch Compute Unit balance and hourly burn rate for one or all profiles."""
@@ -488,12 +508,11 @@ class AuthStore:
     def _resolve_email_from_token_json(self, token_json: str) -> str | None:
         """Refresh token if needed and resolve the Google email address."""
         try:
-            from google.auth.transport.requests import Request
             from google.oauth2.credentials import Credentials
 
             creds = Credentials.from_authorized_user_info(json.loads(token_json))
             if not creds.valid and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
+                _refresh_credentials(creds)
             return _fetch_email_from_access_token(getattr(creds, "token", None))
         except Exception as exc:
             logger.debug("Could not resolve email from imported token: %s", exc)
@@ -504,7 +523,6 @@ class AuthStore:
         try:
             import google.auth
             from colab_cli.auth import PUBLIC_SCOPES
-            from google.auth.transport.requests import Request
         except ImportError as exc:
             raise RpcHandlerError(
                 RpcErrorCode.DEPENDENCY_UNAVAILABLE,
@@ -514,7 +532,7 @@ class AuthStore:
         try:
             creds, _ = google.auth.default(scopes=list(PUBLIC_SCOPES))
             if not creds.valid:
-                creds.refresh(Request())
+                _refresh_credentials(creds)
             return creds
         except Exception as exc:
             raise RpcHandlerError(
