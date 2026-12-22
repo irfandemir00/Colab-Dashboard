@@ -29,9 +29,9 @@ StateStoreFactory = Callable[[str], Any]
 
 def _default_runtime_factory(**kwargs: Any) -> Any:
     """Construct a live ``colab_cli.runtime.ColabRuntime`` instance."""
-    from colab_cli.runtime import ColabRuntime
+    from colab_bridge.transport import create_runtime
 
-    return ColabRuntime(**kwargs)
+    return create_runtime(**kwargs)
 
 
 def _channel_ready(runtime: Any) -> bool:

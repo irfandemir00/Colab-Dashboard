@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from colab_cli.runtime import ColabRuntime
 
 from colab_bridge.files_service import FilesService, normalize_remote_path
 from colab_bridge.kernel_service import KernelService
@@ -152,17 +153,24 @@ class _FakeSessionService:
         }
 
 
-class _FakeRuntime:
+class _FakeRuntime(ColabRuntime):
+    """Keep the installed runtime's execute_code and output conversion intact."""
+
     def __init__(self, responder: Any) -> None:
-        self.kernel_client = object()
+        super().__init__(url="https://runtime.test", token="test")
+        self._kernel_client = object()
         self._responder = responder
 
-    def execute(self, code: str, timeout: float | None = None, output_hook: Any = None) -> None:
+    def _execute_streaming(
+        self, code: str, output_hook: Any, timeout: float | None
+    ) -> dict[str, Any]:
         for line in self._responder(code):
-            if output_hook is not None:
-                output_hook({"msg_type": "stream", "content": {"name": "stdout", "text": line}})
+            output_hook(
+                {"header": {"msg_type": "stream"}, "content": {"name": "stdout", "text": line}}
+            )
+        return {"content": {"status": "ok"}}
 
-    def stop(self) -> None:
+    def stop(self, shutdown_kernel: bool = False) -> None:
         return None
 
 
@@ -247,6 +255,23 @@ def test_files_service_list_upload_download_edit_and_guards(tmp_path: Path) -> N
     assert del_res == {"remote_path": "/content/models/weights.txt", "deleted": True}
 
 
+def test_shell_reports_kernel_reply_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed kernel reply without stream output must not look like exit code zero."""
+    runtime = _FakeRuntime(lambda _: [])
+    reply = {"content": {"status": "error", "ename": "RuntimeError", "evalue": "failed"}}
+    monkeypatch.setattr(runtime, "_execute_streaming", lambda *_: reply)
+    store = _FakeStateStore({"gpu-1": _FakeLocalSession(name="gpu-1")})
+    auth = _FakeAuthStore()
+    kernel = KernelService(
+        auth_store=auth,
+        runtime_factory=lambda **_kw: runtime,
+        state_store_factory=lambda _: store,
+    )
+    service = VmOpsService(auth, _FakeSessionService(), kernel)
+    with pytest.raises(RpcHandlerError, match="RuntimeError: failed"):
+        service.shell_exec_oneshot(account_id="p1", session="gpu-1", command="ls")
+
+
 def test_vm_ops_packages_drive_shell_and_ssh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -325,7 +350,7 @@ def test_vm_ops_packages_drive_shell_and_ssh(
     log_lines = [
         ev["params"]["data"]["line"] for ev in events if ev["params"]["event"] == "package_log"
     ]
-    assert any("Installed 1 package" in line for line in log_lines)
+    assert log_lines == ["$ uv pip install --system einops", "Installed 1 package in 42ms"]
 
     drive_res = vm_ops.drive_mount(account_id="p1", session="gpu-1")
     assert drive_res["status"] == "auth_required"

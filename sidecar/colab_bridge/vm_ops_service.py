@@ -229,34 +229,31 @@ class VmOpsService:
         on_line: Callable[[str, bool], None] | None = None,
     ) -> str:
         """Execute helper Python code on the pooled kernel and capture stdout/stderr."""
-        pooled = self._kernel_service._get_or_create_pooled(account_id, session)
+        def _forward_output(output: dict[str, Any]) -> None:
+            if on_line is None or output.get("output_type") != "stream":
+                return
+            for line in output.get("text", "").splitlines():
+                if not line.startswith(_JSON_RESULT_MARKER):
+                    on_line(line, output.get("name") == "stderr")
+
+        with self._kernel_service._execution_channel(account_id, session) as pooled:
+            try:
+                outputs = pooled.runtime.execute_code(
+                    code, allow_stdin=False, timeout=timeout_secs, output_hook=_forward_output
+                )
+            except TimeoutError as exc:
+                raise RpcHandlerError(RpcErrorCode.OPERATION_TIMEOUT, str(exc)) from exc
+
+        # execute_code may append a kernel error after the last streamed output.
         chunks: list[str] = []
-
-        def _capture_hook(msg: Any) -> None:
-            text_piece = ""
-            is_err = False
-            if isinstance(msg, dict):
-                msg_type = str(msg.get("msg_type", ""))
-                content = msg.get("content", {})
-                if msg_type == "stream" and isinstance(content, dict):
-                    text_piece = str(content.get("text", ""))
-                    is_err = content.get("name") == "stderr"
-                elif msg_type == "error" and isinstance(content, dict):
-                    text_piece = f"{content.get('ename', 'Error')}: {content.get('evalue', '')}\n"
-                    is_err = True
-            elif isinstance(msg, str):
-                text_piece = msg
-
-            if text_piece:
-                chunks.append(text_piece)
+        for output in outputs:
+            if output.get("output_type") == "error":
+                message = f"{output.get('ename', 'Error')}: {output.get('evalue', '')}"
                 if on_line is not None:
-                    for line in text_piece.splitlines():
-                        if not line.startswith(_JSON_RESULT_MARKER):
-                            on_line(line, is_err)
-
-        with pooled.exec_lock:
-            pooled.runtime.execute(code, timeout=timeout_secs, output_hook=_capture_hook)
-
+                    on_line(message, True)
+                raise RpcHandlerError(RpcErrorCode.INTERNAL_ERROR, message)
+            if output.get("output_type") == "stream":
+                chunks.append(output.get("text", ""))
         return "".join(chunks)
 
     def packages_list(self, *, account_id: str, session: str) -> dict[str, Any]:

@@ -11,15 +11,18 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from jupyter_kernel_client import manager
 from urllib3.util import connection
 
 from colab_bridge.auth_store import OAUTH_ORIGIN, AuthStore, _refresh_credentials
+from colab_bridge.kernel_service import _default_runtime_factory
 from colab_bridge.protocol import RpcErrorCode, RpcHandlerError
 from colab_bridge.session_service import SessionService
 from colab_bridge.transport import GoogleHTTPSAdapter
 
 HOST = "colab.research.google.com"
 ASSIGN = f"https://{HOST}/tun/m/assign"
+RUNTIME = "https://8080-gpu-test.us-west4.prod.r.colab.dev"
 
 
 def _invalid_session() -> ssl.SSLError:
@@ -87,3 +90,61 @@ def test_refresh_uses_google_transport() -> None:
     _refresh_credentials(creds)
     request = creds.refresh.call_args.args[0]
     assert isinstance(request.session.get_adapter(OAUTH_ORIGIN + "token"), GoogleHTTPSAdapter)
+
+
+@pytest.fixture
+def kernel_manager(monkeypatch: pytest.MonkeyPatch) -> manager.KernelHttpManager:
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setattr(manager, "requests", requests)
+    runtime = _default_runtime_factory(url=RUNTIME, token="test-token")
+    return manager.KernelHttpManager(
+        server_url=runtime.url,
+        token=runtime.token,
+        headers={"X-Colab-Runtime-Proxy-Token": runtime.token},
+    )
+
+
+def test_kernel_tls_eof_before_post_recovers(
+    kernel_manager: manager.KernelHttpManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ipv6 = MagicMock(family=socket.AF_INET6)
+    dial = MagicMock(side_effect=[ipv6, MagicMock(family=socket.AF_INET)])
+    monkeypatch.setattr(connection, "create_connection", dial)
+    address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.2", 443))
+    monkeypatch.setattr(socket, "getaddrinfo", MagicMock(return_value=[address]))
+    tls = MagicMock()
+    tls.makefile.return_value = io.BytesIO(
+        b'HTTP/1.1 201 Created\r\nConnection: close\r\n\r\n{"id":"kernel-1"}'
+    )
+    handshake = MagicMock(side_effect=[ssl.SSLEOFError(), tls])
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
+
+    assert kernel_manager.start_kernel("python3")["id"] == "kernel-1"
+    host = RUNTIME.removeprefix("https://")
+    assert [call.args[0][0] for call in dial.call_args_list] == [host, "192.0.2.2"]
+    assert [call.kwargs["server_hostname"] for call in handshake.call_args_list] == [host, host]
+    sent = b"".join(call.args[0] for call in tls.sendall.call_args_list)
+    assert sent.count(b"POST /api/kernels ") == 1
+    assert b"X-Colab-Runtime-Proxy-Token: test-token" in sent
+    assert b"Authorization: Bearer test-token" in sent
+
+
+@pytest.mark.parametrize("after_send", [False, True])
+def test_kernel_tls_failure_does_not_replay_post(
+    kernel_manager: manager.KernelHttpManager,
+    monkeypatch: pytest.MonkeyPatch,
+    after_send: bool,
+) -> None:
+    dial = MagicMock(return_value=MagicMock(family=socket.AF_INET))
+    monkeypatch.setattr(connection, "create_connection", dial)
+    tls = MagicMock()
+    tls.makefile.return_value.readline.side_effect = ssl.SSLEOFError()
+    handshake = MagicMock(return_value=tls)
+    if not after_send:
+        handshake.side_effect = ssl.SSLCertVerificationError()
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
+    with pytest.raises(RpcHandlerError) as error:
+        kernel_manager.start_kernel("python3")
+    assert error.value.data == {"kind": "kernel_tls_error"}
+    assert dial.call_count == 1
+    assert tls.sendall.called == after_send

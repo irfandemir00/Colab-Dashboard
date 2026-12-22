@@ -303,7 +303,7 @@ class SessionService:
 
     def stop_session(self, account_id: str, session: str) -> dict[str, Any]:
         """Shut down the kernel and unassign a single Colab VM."""
-        from colab_cli.runtime import ColabRuntime
+        from colab_bridge.transport import create_runtime
 
         client = self._auth_store.create_colab_client(account_id)
         store = self._state_store_for(account_id)
@@ -311,7 +311,7 @@ class SessionService:
 
         if local is not None:
             try:
-                ColabRuntime(
+                create_runtime(
                     local.url,
                     local.token,
                     kernel_id=local.kernel_id,
@@ -373,7 +373,7 @@ class SessionService:
 
     def restart_kernel(self, account_id: str, session: str) -> dict[str, Any]:
         """Restart the Jupyter kernel of a tracked or remote Colab session."""
-        from colab_cli.runtime import ColabRuntime
+        from colab_bridge.transport import create_runtime
 
         store = self._state_store_for(account_id)
         local = store.get(session)
@@ -386,7 +386,7 @@ class SessionService:
                     RpcErrorCode.NOT_FOUND,
                     f"Session '{session}' not found on account '{account_id}'",
                 )
-            runtime = ColabRuntime(
+            runtime = create_runtime(
                 matched.runtime_proxy_info.url,
                 matched.runtime_proxy_info.token,
             )
@@ -408,7 +408,7 @@ class SessionService:
             local.session_id = sid
             store.add(local)
 
-        runtime = ColabRuntime(
+        runtime = create_runtime(
             local.url,
             local.token,
             kernel_id=local.kernel_id,
