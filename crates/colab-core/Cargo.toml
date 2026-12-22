@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Colab-Dashboard Contributors. All rights reserved.
+
+[package]
+name = "colab-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core runtime services for Colab Dashboard including Python sidecar process management and typed RPC client."
+
+[dependencies]
+alacritty_terminal.workspace = true
+colab-protocol.workspace = true
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

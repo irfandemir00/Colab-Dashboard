@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">Colab Dashboard</title>
+  <defs>
+    <linearGradient id="tile" x2="0.35" y2="1">
+      <stop stop-color="#303038"/>
+      <stop offset="1" stop-color="#101014"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0.6" y1="0" x2="0.3" y2="1">
+      <stop stop-color="#FFCF50"/>
+      <stop offset=".5" stop-color="#F59E0B"/>
+      <stop offset="1" stop-color="#FF761B"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="127" height="127" rx="30" fill="url(#tile)" stroke="#ffffff" stroke-opacity=".14"/>
+  <path fill="url(#amber)" d="M92 32 A44 44 0 1 0 92 96 L80 83 A26.3 26.3 0 1 1 80 45 Z"/>
+  <g fill="#FAFAFA">
+    <rect x="56" y="64" width="12" height="14" rx="3"/>
+    <rect x="75" y="54" width="12" height="24" rx="3"/>
+    <rect x="94" y="44" width="12" height="34" rx="3"/>
+  </g>
+</svg>
