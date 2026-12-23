@@ -74,10 +74,13 @@ struct RawCell {
     source: MultilineText,
     #[serde(default = "empty_object")]
     metadata: Value,
+    // None omits the field (Markdown); Some(None) writes null (unexecuted code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    execution_count: Option<u32>,
+    execution_count: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outputs: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachments: Option<Value>,
 }
 
 fn empty_multiline() -> MultilineText {
@@ -127,7 +130,7 @@ pub fn load_ipynb_str(
         }
         cell.metadata = raw_cell.metadata;
         if cell_type == CellType::Code {
-            cell.execution_count = raw_cell.execution_count;
+            cell.execution_count = raw_cell.execution_count.flatten();
             if let Some(raw_outputs) = raw_cell.outputs {
                 for raw_out in raw_outputs {
                     if let Some(parsed) = parse_raw_output(&raw_out) {
@@ -135,6 +138,8 @@ pub fn load_ipynb_str(
                     }
                 }
             }
+        } else {
+            cell.attachments = raw_cell.attachments;
         }
         cells.push(cell);
     }
@@ -164,12 +169,13 @@ pub fn save_ipynb_str(doc: &NotebookDocument) -> Result<String, CoreError> {
         .cells
         .iter()
         .map(|cell| {
-            let (execution_count, outputs) = match cell.cell_type {
+            let (execution_count, outputs, attachments) = match cell.cell_type {
                 CellType::Code => (
-                    cell.execution_count,
+                    Some(cell.execution_count),
                     Some(cell.outputs.iter().map(serialize_output).collect()),
+                    None,
                 ),
-                CellType::Markdown => (None, None),
+                CellType::Markdown => (None, None, cell.attachments.clone()),
             };
             RawCell {
                 id: Some(cell.id.clone()),
@@ -178,6 +184,7 @@ pub fn save_ipynb_str(doc: &NotebookDocument) -> Result<String, CoreError> {
                 metadata: cell.metadata.clone(),
                 execution_count,
                 outputs,
+                attachments,
             }
         })
         .collect();
