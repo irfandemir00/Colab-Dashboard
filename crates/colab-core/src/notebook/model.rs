@@ -126,6 +126,8 @@ pub struct NotebookCell {
     pub pending_clear_on_next_output: bool,
     /// Preserved raw cell metadata JSON for lossless `.ipynb` round-tripping.
     pub metadata: Value,
+    /// Original Markdown attachment MIME bundles keyed by filename, if present.
+    pub attachments: Option<Value>,
 }
 
 impl NotebookCell {
@@ -144,6 +146,7 @@ impl NotebookCell {
             outputs_collapsed: false,
             pending_clear_on_next_output: false,
             metadata: json!({}),
+            attachments: None,
         }
     }
 
@@ -164,6 +167,7 @@ impl NotebookCell {
             outputs_collapsed: false,
             pending_clear_on_next_output: false,
             metadata: json!({}),
+            attachments: None,
         }
     }
 

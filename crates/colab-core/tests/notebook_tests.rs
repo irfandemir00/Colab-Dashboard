@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use colab_core::{
     AnsiColor, CellOutput, CellType, CoreError, NotebookCell, NotebookDocument, StreamKind,
-    apply_carriage_returns, decode_base64, load_ipynb_str, parse_ansi_segments,
-    parse_python_script, save_ipynb_str, strip_ansi_codes,
+    apply_carriage_returns, decode_base64, load_ipynb_str, load_notebook_file, parse_ansi_segments,
+    parse_python_script, save_ipynb_str, save_notebook_file, strip_ansi_codes,
 };
 use colab_protocol::{KernelOutputEvent, KernelOutputKind};
 use serde_json::json;
@@ -59,6 +59,132 @@ fn ipynb_v4_roundtrip_preserves_cells_and_outputs() -> Result<(), Box<dyn std::e
             text
         } if text == "hello\nworld\n"
     ));
+    Ok(())
+}
+
+#[test]
+fn ipynb_roundtrip_preserves_markdown_attachments() -> Result<(), Box<dyn std::error::Error>> {
+    let attachments = json!({
+        "figure.png": {"image/png": ["iVBORw0K", "Ggo="]},
+        "diagram.svg": {"image/svg+xml": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"}
+    });
+    let original = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "id": "attached",
+                "cell_type": "markdown",
+                "metadata": {"tags": ["notes"]},
+                "source": ["![Figure](attachment:figure.png)\n", "![Diagram](attachment:diagram.svg)"],
+                "attachments": attachments
+            },
+            {"id": "empty", "cell_type": "markdown", "metadata": {}, "source": "", "attachments": {}},
+            {"id": "plain", "cell_type": "markdown", "metadata": {}, "source": "# Plain"}
+        ]
+    });
+    let mut doc = load_ipynb_str(&original.to_string(), "attachments.ipynb")?;
+    doc.cells[0].source.push_str("\nEdited text");
+
+    let saved: serde_json::Value = serde_json::from_str(&save_ipynb_str(&doc)?)?;
+    assert_eq!(saved["cells"][0]["attachments"], attachments);
+    assert_eq!(
+        saved["cells"][0]["metadata"],
+        original["cells"][0]["metadata"]
+    );
+    assert_eq!(saved["cells"][1]["attachments"], json!({}));
+    assert!(saved["cells"][2].get("attachments").is_none());
+    let reloaded = load_ipynb_str(&saved.to_string(), "attachments.ipynb")?;
+    assert_eq!(reloaded.cells[0].source, doc.cells[0].source);
+    assert_eq!(reloaded.cells[0].id, "attached");
+    Ok(())
+}
+
+#[test]
+fn ipynb_serializes_execution_count_only_for_code_cells() -> Result<(), Box<dyn std::error::Error>>
+{
+    let original = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {"id": "unrun", "cell_type": "code", "metadata": {}, "source": "x = 1", "execution_count": null, "outputs": []},
+            {"id": "run", "cell_type": "code", "metadata": {}, "source": "x", "execution_count": 7, "outputs": []},
+            {"id": "legacy", "cell_type": "code", "metadata": {}, "source": "pass", "outputs": []},
+            {"id": "notes", "cell_type": "markdown", "metadata": {}, "source": "# Notes"}
+        ]
+    });
+    let mut doc = load_ipynb_str(&original.to_string(), "counts.ipynb")?;
+    let saved: serde_json::Value = serde_json::from_str(&save_ipynb_str(&doc)?)?;
+    assert_eq!(
+        saved["cells"][0].get("execution_count"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(saved["cells"][1]["execution_count"], json!(7));
+    assert_eq!(
+        saved["cells"][2].get("execution_count"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(saved["cells"][0]["outputs"], json!([]));
+    assert!(saved["cells"][0].get("attachments").is_none());
+    assert!(saved["cells"][3].get("execution_count").is_none());
+    assert!(saved["cells"][3].get("outputs").is_none());
+
+    doc.clear_all_outputs();
+    let cleared: serde_json::Value = serde_json::from_str(&save_ipynb_str(&doc)?)?;
+    assert_eq!(
+        cleared["cells"][1].get("execution_count"),
+        Some(&serde_json::Value::Null)
+    );
+    Ok(())
+}
+
+#[test]
+fn ipynb_file_save_preserves_attachments_and_null_execution_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::temp_dir().join(format!(
+        "colab-notebook-roundtrip-{}.ipynb",
+        std::process::id()
+    ));
+    let original = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "id": "notes",
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": "![Figure](attachment:figure.png)",
+                "attachments": {"figure.png": {"image/png": "iVBORw0KGgo="}}
+            },
+            {
+                "id": "code",
+                "cell_type": "code",
+                "metadata": {},
+                "source": "print(1)",
+                "execution_count": null,
+                "outputs": []
+            }
+        ]
+    });
+    std::fs::write(&path, original.to_string())?;
+    let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let doc = load_notebook_file(&path)?;
+        save_notebook_file(&doc, &path)?;
+        Ok(serde_json::from_str(&std::fs::read_to_string(&path)?)?)
+    })();
+    std::fs::remove_file(&path)?;
+    let saved = result?;
+    assert_eq!(
+        saved["cells"][0]["attachments"],
+        original["cells"][0]["attachments"]
+    );
+    assert_eq!(
+        saved["cells"][1].get("execution_count"),
+        Some(&serde_json::Value::Null)
+    );
     Ok(())
 }
 
